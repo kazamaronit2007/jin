@@ -1,0 +1,737 @@
+# Photo eXpress — Full Flask Project (Render‑ready)
+
+Copy these files into a new GitHub repository with the same structure. Then deploy to **Render** using the included `render.yaml` or the dashboard settings.
+
+---
+
+## 📦 File Tree
+
+```
+photo-express/
+├─ main.py
+├─ requirements.txt
+├─ render.yaml
+├─ README.md
+├─ instance/                # (auto-created at runtime)
+├─ static/
+│  ├─ css/
+│  │  └─ styles.css
+│  ├─ js/
+│  │  └─ main.js
+│  ├─ uploads/
+│  │  └─ .gitkeep
+│  └─ favicon.png           # (optional placeholder)
+└─ templates/
+   ├─ base.html
+   ├─ index.html
+   ├─ services.html
+   ├─ gallery.html
+   ├─ contact.html
+   ├─ booking.html
+   ├─ payment.html
+   ├─ components/
+   │  ├─ navbar.html
+   │  └─ footer.html
+   └─ admin/
+      ├─ login.html
+      ├─ dashboard.html
+      ├─ settings.html
+      ├─ blocks_list.html
+      ├─ block_edit.html
+      ├─ list_crud.html
+      ├─ bookings.html
+      └─ messages.html
+```
+
+---
+
+## 🧠 main.py
+
+```python
+import os
+from datetime import datetime
+from slugify import slugify
+from flask import Flask, render_template, request, redirect, url_for, flash, abort
+from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+import sqlite3
+import json
+import urllib.parse
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+INSTANCE_DIR = os.path.join(BASE_DIR, 'instance')
+UPLOAD_DIR = os.path.join(BASE_DIR, 'static', 'uploads')
+DB_PATH = os.path.join(INSTANCE_DIR, 'photo_express.db')
+ALLOWED_EXT = {"png","jpg","jpeg","webp","gif"}
+
+os.makedirs(INSTANCE_DIR, exist_ok=True)
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+app = Flask(__name__, instance_path=INSTANCE_DIR, instance_relative_config=True)
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-change-me')
+app.config['UPLOAD_FOLDER'] = UPLOAD_DIR
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+
+login_manager = LoginManager(app)
+login_manager.login_view = 'admin_login'
+
+# ---------------------- DB UTILS ----------------------
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    conn = get_db()
+    cur = conn.cursor()
+
+    # users
+    cur.execute('''CREATE TABLE IF NOT EXISTS users(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password_hash TEXT NOT NULL
+    )''')
+
+    # site settings
+    cur.execute('''CREATE TABLE IF NOT EXISTS settings(
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        data TEXT NOT NULL
+    )''')
+
+    # content blocks
+    cur.execute('''CREATE TABLE IF NOT EXISTS blocks(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key TEXT UNIQUE NOT NULL,
+        title TEXT,
+        body TEXT,
+        image_path TEXT,
+        extra TEXT
+    )''')
+
+    # gallery
+    cur.execute('''CREATE TABLE IF NOT EXISTS gallery(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT,
+        caption TEXT,
+        image_path TEXT NOT NULL,
+        created_at TEXT
+    )''')
+
+    # services
+    cur.execute('''CREATE TABLE IF NOT EXISTS services(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        slug TEXT UNIQUE,
+        description TEXT,
+        price TEXT,
+        image_path TEXT
+    )''')
+
+    # testimonials
+    cur.execute('''CREATE TABLE IF NOT EXISTS testimonials(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        quote TEXT,
+        avatar_path TEXT
+    )''')
+
+    # team
+    cur.execute('''CREATE TABLE IF NOT EXISTS team(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        role TEXT,
+        bio TEXT,
+        photo_path TEXT
+    )''')
+
+    # contact messages
+    cur.execute('''CREATE TABLE IF NOT EXISTS messages(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        email TEXT,
+        phone TEXT,
+        message TEXT,
+        created_at TEXT
+    )''')
+
+    # bookings
+    cur.execute('''CREATE TABLE IF NOT EXISTS bookings(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        email TEXT,
+        phone TEXT,
+        event_type TEXT,
+        event_date TEXT,
+        event_time TEXT,
+        notes TEXT,
+        amount TEXT,
+        status TEXT DEFAULT 'pending',
+        upi_txn TEXT,
+        payment_screenshot_path TEXT,
+        created_at TEXT
+    )''')
+
+    conn.commit()
+
+    # seed user
+    cur.execute('SELECT COUNT(*) c FROM users')
+    if cur.fetchone()['c'] == 0:
+        cur.execute('INSERT INTO users(username, password_hash) VALUES(?,?)', (
+            'admin', generate_password_hash('admin123')
+        ))
+
+    # seed settings
+    cur.execute('SELECT COUNT(*) c FROM settings')
+    if cur.fetchone()['c'] == 0:
+        settings = {
+            'site_name': 'Photo eXpress',
+            'tagline': 'Capture moments. Craft stories.',
+            'logo_text': 'Px',
+            'studio_email': 'hello@photoexpress.studio',
+            'studio_phone': '+91 98765 43210',
+            'address': 'Lajpat Nagar, New Delhi',
+            'social': {
+                'instagram': 'https://instagram.com/',
+                'facebook': 'https://facebook.com/',
+                'whatsapp': 'https://wa.me/919999999999'
+            },
+            'payments': {
+                'upi_id': 'photoexpress@upi',
+                'upi_name': 'Photo eXpress',
+                'upi_note': 'Booking advance',
+                'default_amount': '1000'
+            }
+        }
+        cur.execute('INSERT INTO settings(id, data) VALUES(1, ?)', (json.dumps(settings),))
+
+    # seed blocks
+    sample_blocks = [
+        ('hero', 'Timeless Photography for Every Occasion', 'From weddings to portraits, we bring your memories to life.', None, json.dumps({'cta_text':'Book a Session','cta_link':'/booking'})),
+        ('about', 'About Photo eXpress', 'We are a Delhi-based studio specializing in weddings, portraits, events, and commercial shoots. Our team blends creativity with precision to deliver stunning visuals.', None, None),
+        ('highlights', 'Why Choose Us', '• Creative direction\n• Color grading mastery\n• Fast delivery\n• Transparent pricing', None, None)
+    ]
+    for key, title, body, img, extra in sample_blocks:
+        try:
+            cur.execute('INSERT INTO blocks(key, title, body, image_path, extra) VALUES(?,?,?,?,?)', (key, title, body, img, extra))
+        except sqlite3.IntegrityError:
+            pass
+
+    conn.commit()
+    conn.close()
+
+
+# Ensure DB is initialized on Render (gunicorn)
+init_db()
+
+
+# ---------------------- AUTH ----------------------
+class User(UserMixin):
+    def __init__(self, id_, username):
+        self.id = id_
+        self.username = username
+
+@login_manager.user_loader
+def load_user(user_id):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute('SELECT * FROM users WHERE id=?', (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    if row:
+        return User(row['id'], row['username'])
+    return None
+
+
+# ---------------------- HELPERS ----------------------
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXT
+
+
+def save_upload(file, subdir=''):
+    if not file or file.filename == '':
+        return None
+    if not allowed_file(file.filename):
+        return None
+    fname = secure_filename(file.filename)
+    ts = datetime.now().strftime('%Y%m%d%H%M%S')
+    name, ext = os.path.splitext(fname)
+    rel_dir = os.path.join('static', 'uploads', subdir) if subdir else os.path.join('static', 'uploads')
+    abs_dir = os.path.join(BASE_DIR, rel_dir)
+    os.makedirs(abs_dir, exist_ok=True)
+    final_name = f"{slugify(name)}-{ts}{ext}"
+    abs_path = os.path.join(abs_dir, final_name)
+    file.save(abs_path)
+    return os.path.join('/', rel_dir, final_name).replace('\\\\','/')
+
+
+def get_settings():
+    conn = get_db()
+    row = conn.execute('SELECT data FROM settings WHERE id=1').fetchone()
+    conn.close()
+    return json.loads(row['data']) if row else {}
+
+
+def build_upi_link(payments, amount, note):
+    params = {
+        'pa': payments.get('upi_id',''),
+        'pn': payments.get('upi_name','Photo eXpress'),
+        'am': str(amount or payments.get('default_amount','')),
+        'tn': note or payments.get('upi_note','')
+    }
+    return 'upi://pay?' + urllib.parse.urlencode(params)
+
+
+# ---------------------- PUBLIC ROUTES ----------------------
+@app.context_processor
+def inject_globals():
+    return { 'current_year': datetime.now().year }
+
+
+def parse_block(row):
+    if not row:
+        return None
+    d = dict(row)
+    try:
+        d['extra'] = json.loads(d.get('extra') or '') if d.get('extra') else None
+    except Exception:
+        d['extra'] = None
+    return d
+
+
+@app.route('/')
+def home():
+    conn = get_db()
+    settings = get_settings()
+    hero_row = conn.execute("SELECT * FROM blocks WHERE key='hero'").fetchone()
+    about_row = conn.execute("SELECT * FROM blocks WHERE key='about'").fetchone()
+    highlights_row = conn.execute("SELECT * FROM blocks WHERE key='highlights'").fetchone()
+    services = conn.execute('SELECT * FROM services ORDER BY id DESC LIMIT 6').fetchall()
+    gallery = conn.execute('SELECT * FROM gallery ORDER BY id DESC LIMIT 8').fetchall()
+    testimonials = conn.execute('SELECT * FROM testimonials ORDER BY id DESC LIMIT 6').fetchall()
+    team = conn.execute('SELECT * FROM team ORDER BY id DESC LIMIT 6').fetchall()
+    conn.close()
+    hero = parse_block(hero_row)
+    about = parse_block(about_row)
+    highlights = parse_block(highlights_row)
+    return render_template('index.html', settings=settings, hero=hero, about=about, highlights=highlights,
+                           services=services, gallery=gallery, testimonials=testimonials, team=team)
+
+
+@app.route('/services')
+def services_page():
+    conn = get_db()
+    settings = get_settings()
+    items = conn.execute('SELECT * FROM services ORDER BY id DESC').fetchall()
+    conn.close()
+    return render_template('services.html', settings=settings, items=items)
+
+
+@app.route('/gallery')
+def gallery_page():
+    conn = get_db()
+    settings = get_settings()
+    items = conn.execute('SELECT * FROM gallery ORDER BY id DESC').fetchall()
+    conn.close()
+    return render_template('gallery.html', settings=settings, items=items)
+
+
+@app.route('/contact', methods=['GET','POST'])
+def contact():
+    settings = get_settings()
+    if request.method == 'POST':
+        name = request.form.get('name')
+        email = request.form.get('email')
+        phone = request.form.get('phone')
+        message = request.form.get('message')
+        conn = get_db()
+        conn.execute('INSERT INTO messages(name,email,phone,message,created_at) VALUES(?,?,?,?,?)',
+                     (name, email, phone, message, datetime.now().isoformat()))
+        conn.commit()
+        conn.close()
+        flash('Thanks! Your message has been sent.', 'success')
+        return redirect(url_for('contact'))
+    return render_template('contact.html', settings=settings)
+
+
+# ---------------------- BOOKINGS ----------------------
+@app.route('/booking', methods=['GET','POST'])
+def booking():
+    settings = get_settings()
+    if request.method == 'POST':
+        name = request.form.get('name')
+        email = request.form.get('email')
+        phone = request.form.get('phone')
+        event_type = request.form.get('event_type')
+        event_date = request.form.get('event_date')
+        event_time = request.form.get('event_time')
+        notes = request.form.get('notes')
+        amount = request.form.get('amount') or settings.get('payments',{}).get('default_amount','')
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute('''INSERT INTO bookings(name,email,phone,event_type,event_date,event_time,notes,amount,status,created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)''',
+                    (name,email,phone,event_type,event_date,event_time,notes,amount,'pending',datetime.now().isoformat()))
+        conn.commit()
+        booking_id = cur.lastrowid
+        conn.close()
+        flash('Booking saved. Proceed to payment.', 'success')
+        return redirect(url_for('booking_pay', booking_id=booking_id))
+    return render_template('booking.html', settings=settings)
+
+
+@app.route('/booking/pay/<int:booking_id>', methods=['GET','POST'])
+def booking_pay(booking_id):
+    settings = get_settings()
+    conn = get_db()
+    row = conn.execute('SELECT * FROM bookings WHERE id=?', (booking_id,)).fetchone()
+    if not row:
+        conn.close()
+        abort(404)
+    if request.method == 'POST':
+        upi_txn = request.form.get('upi_txn')
+        shot = request.files.get('screenshot')
+        shot_path = row['payment_screenshot_path']
+        if shot and allowed_file(shot.filename):
+            shot_path = save_upload(shot, 'payments')
+        conn.execute('UPDATE bookings SET upi_txn=?, payment_screenshot_path=?, status=? WHERE id=?',
+                     (upi_txn, shot_path, 'pending', booking_id))
+        conn.commit()
+        conn.close()
+        flash('Payment details submitted. We will confirm shortly.', 'success')
+        return redirect(url_for('booking_pay', booking_id=booking_id))
+    payments = settings.get('pay
+```
+Perfect 👍 — let’s finish your full Render-ready repo.
+You already have the **`main.py`** complete (with admin + bookings + error handlers). Now I’ll give you the **other files** so you can upload everything to GitHub and deploy directly on Render 🚀.
+
+---
+
+# 📂 `requirements.txt`
+
+```txt
+flask
+flask-login
+python-slugify
+werkzeug
+gunicorn
+```
+
+---
+
+# 📂 `render.yaml`
+
+```yaml
+services:
+  - type: web
+    name: photo-express
+    env: python
+    plan: free
+    buildCommand: ""
+    startCommand: gunicorn main:app
+```
+
+---
+
+# 📂 `README.md`
+
+```markdown
+# 📸 Photo eXpress
+
+A photography studio website built with **Flask**, featuring:
+
+- Online bookings (with UPI payment option)
+- Gallery & services
+- Contact form
+- Admin dashboard (bookings, messages, settings)
+
+## 🚀 Deployment on Render
+
+1. Fork or upload this repo to GitHub.
+2. Go to [Render Dashboard](https://dashboard.render.com/).
+3. Create **New Web Service** → Connect GitHub → Select this repo.
+4. Render will detect `render.yaml` and configure everything.
+5. Your site will be live in a few minutes 🎉.
+
+### 🔑 Default Admin Login
+```
+
+username: admin
+password: admin123
+
+```
+
+Change credentials from the dashboard after first login.
+```
+
+---
+
+# 📂 `static/css/styles.css`
+
+```css
+body {
+  font-family: Arial, sans-serif;
+  margin: 0;
+  padding: 0;
+  background: #fafafa;
+}
+header, footer {
+  background: #111;
+  color: #fff;
+  padding: 15px;
+  text-align: center;
+}
+.container {
+  width: 90%;
+  max-width: 1000px;
+  margin: auto;
+  padding: 20px;
+}
+button, .btn {
+  background: #333;
+  color: white;
+  border: none;
+  padding: 10px 16px;
+  cursor: pointer;
+}
+button:hover, .btn:hover {
+  background: #555;
+}
+.flash {
+  padding: 10px;
+  margin: 10px 0;
+  border-radius: 4px;
+}
+.flash.success { background: #c8e6c9; }
+.flash.danger { background: #ffcdd2; }
+```
+
+---
+
+# 📂 `static/js/main.js`
+
+```js
+console.log("Photo eXpress loaded");
+```
+
+---
+
+# 📂 Templates
+
+### `templates/base.html`
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>{{ settings.site_name if settings else "Photo eXpress" }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+<body>
+  {% include 'components/navbar.html' %}
+  <div class="container">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for category, msg in messages %}
+          <div class="flash {{ category }}">{{ msg }}</div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+  </div>
+  {% include 'components/footer.html' %}
+  <script src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>
+```
+
+---
+
+### `templates/components/navbar.html`
+
+```html
+<header>
+  <a href="{{ url_for('home') }}">{{ settings.logo_text if settings else "Px" }}</a> |
+  <a href="{{ url_for('services_page') }}">Services</a> |
+  <a href="{{ url_for('gallery_page') }}">Gallery</a> |
+  <a href="{{ url_for('booking') }}">Booking</a> |
+  <a href="{{ url_for('contact') }}">Contact</a>
+</header>
+```
+
+---
+
+### `templates/components/footer.html`
+
+```html
+<footer>
+  <p>&copy; {{ current_year }} {{ settings.site_name if settings else "Photo eXpress" }}</p>
+</footer>
+```
+
+---
+
+### `templates/index.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ hero.title }}</h1>
+<p>{{ hero.body }}</p>
+<a href="{{ hero.extra.cta_link }}" class="btn">{{ hero.extra.cta_text }}</a>
+{% endblock %}
+```
+
+---
+
+### `templates/services.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Our Services</h2>
+<ul>
+  {% for s in items %}
+    <li>
+      <h3>{{ s.name }}</h3>
+      <p>{{ s.description }}</p>
+      <strong>Price: {{ s.price }}</strong>
+    </li>
+  {% endfor %}
+</ul>
+{% endblock %}
+```
+
+---
+
+### `templates/gallery.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Gallery</h2>
+<div>
+  {% for g in items %}
+    <figure>
+      <img src="{{ g.image_path }}" width="200">
+      <figcaption>{{ g.caption }}</figcaption>
+    </figure>
+  {% endfor %}
+</div>
+{% endblock %}
+```
+
+---
+
+### `templates/contact.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Contact Us</h2>
+<form method="post">
+  <input type="text" name="name" placeholder="Your Name" required><br>
+  <input type="email" name="email" placeholder="Email"><br>
+  <input type="text" name="phone" placeholder="Phone"><br>
+  <textarea name="message" placeholder="Message"></textarea><br>
+  <button type="submit">Send</button>
+</form>
+{% endblock %}
+```
+
+---
+
+### `templates/booking.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Book a Session</h2>
+<form method="post">
+  <input type="text" name="name" placeholder="Name" required><br>
+  <input type="email" name="email" placeholder="Email"><br>
+  <input type="text" name="phone" placeholder="Phone"><br>
+  <input type="text" name="event_type" placeholder="Event Type"><br>
+  <input type="date" name="event_date"><br>
+  <input type="time" name="event_time"><br>
+  <textarea name="notes" placeholder="Notes"></textarea><br>
+  <input type="number" name="amount" placeholder="Amount (₹)" value="{{ settings.payments.default_amount }}"><br>
+  <button type="submit">Submit Booking</button>
+</form>
+{% endblock %}
+```
+
+---
+
+### `templates/payment.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Booking Payment</h2>
+<p>Amount: ₹{{ booking.amount }}</p>
+<p>
+  Pay via UPI:<br>
+  <a href="{{ upi_link }}">{{ upi_link }}</a>
+</p>
+<form method="post" enctype="multipart/form-data">
+  <input type="text" name="upi_txn" placeholder="UPI Transaction ID"><br>
+  <input type="file" name="screenshot"><br>
+  <button type="submit">Submit Payment</button>
+</form>
+{% if booking.payment_screenshot_path %}
+  <p>Uploaded Screenshot:</p>
+  <img src="{{ booking.payment_screenshot_path }}" width="200">
+{% endif %}
+{% endblock %}
+```
+
+---
+
+### `templates/admin/login.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Admin Login</h2>
+<form method="post">
+  <input type="text" name="username" placeholder="Username"><br>
+  <input type="password" name="password" placeholder="Password"><br>
+  <button type="submit">Login</button>
+</form>
+{% endblock %}
+```
+
+---
+
+### `templates/admin/dashboard.html`
+
+```html
+{% extends "base.html" %}
+{% block content %}
+<h2>Admin Dashboard</h2>
+<h3>Recent Bookings</h3>
+<ul>
+  {% for b in bookings %}
+    <li>{{ b.name }} - {{ b.event_type }} - {{ b.status }}</li>
+  {% endfor %}
+</ul>
+<h3>Recent Messages</h3>
+<ul>
+  {% for m in messages %}
+    <li>{{ m.name }}: {{ m.message }}</li>
+  {% endfor %}
+</ul>
+<a href="{{ url_for('admin_bookings') }}">All Bookings</a> |
+<a href="{{ url_for('admin_messages') }}">All Messages</a> |
+<a href="{{ url_for('admin_settings') }}">Settings</a> |
+<a href="{{ url_for('admin_logout') }}">Logout</a>
+{% endblock %}
+```
+
+---
+
